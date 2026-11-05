@@ -45,3 +45,12 @@ hardware/swing-seat/source/output_retained/
 logdir/.claude/
 logdir/
 logdir/.claude/worktrees/
+
+# 训练运行产物与 FSM 评估视频（体积大且可再生，不入库）
+runs/
+fsm/
+MUJOCO_LOG.TXT
+
+# 本地备份文件
+*.orig_head
+*.bak

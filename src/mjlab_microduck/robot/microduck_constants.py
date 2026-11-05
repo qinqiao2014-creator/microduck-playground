@@ -13,7 +13,11 @@ from mjlab.utils.spec_config import CollisionCfg
 
 _ROBOT_DIR: Path = Path(os.path.dirname(__file__)) / "microduck"
 
-MICRODUCK_WALK_XML: Path = _ROBOT_DIR / "robot_walk.xml"
+MICRODUCK_WALK_XML: Path = Path(
+    os.environ.get("MICRODUCK_WALK_XML", _ROBOT_DIR / "robot_walk.xml")
+)
+# ^ override with MICRODUCK_WALK_XML=.../robot_walk_orig_head.xml.bak to A/B the
+#   head-collider change without editing any file (see runs/drop_test.py).
 # Full-collision model, shared by standup / ground-pick / walk-rollers tasks.
 MICRODUCK_ALLCOLLISIONS_XML: Path = _ROBOT_DIR / "robot_allcollisions.xml"
 # 70mm / 15g ball prop for the BallKick task.
