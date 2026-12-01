@@ -175,3 +175,19 @@ def microduck_vel_symmetry(
         aug_actions = torch.cat([actions, actions_sym], dim=0)
 
     return aug_obs, aug_actions
+
+
+def microduck_stair_symmetry(
+    env, obs: TensorDict | None, actions: torch.Tensor | None,
+) -> tuple[TensorDict | None, torch.Tensor | None]:
+    """Reflect foothold distances and measured support in a goal-aware actor."""
+    aug_obs, aug_actions = microduck_vel_symmetry(env, obs, actions)
+    if obs is not None:
+        actor = obs["actor"]
+        mirrored = aug_obs["actor"][len(actor):]
+        # Root-to-goal x and each sole's x/z offsets are even in world y.
+        mirrored[:, 55:60] = actor[:, [55, 57, 56, 59, 58]]
+        head = env.unwrapped.cfg.observations["actor"].terms["head_command"]
+        if head.func.__name__ == "stair_transfer_contact_observation":
+            mirrored[:, 53:55] = actor[:, [54, 53]]
+    return aug_obs, aug_actions

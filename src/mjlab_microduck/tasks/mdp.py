@@ -8345,3 +8345,537 @@ def basketball_body_pad(env: ManagerBasedRlEnv) -> torch.Tensor:
 def basketball_head_pad(env: ManagerBasedRlEnv) -> torch.Tensor:
     """Zero pad for the 4-D head_command slot (61-D contract, no head command here)."""
     return torch.zeros(env.num_envs, 4, device=env.device)
+
+
+# ── Single-step stair transfer ──────────────────────────────────────────────
+
+
+def stair_brake_command(
+    env: ManagerBasedRlEnv, env_ids, target_x: float, speed: float,
+    brake_distance: float, tread_depth: float,
+) -> None:
+    """Use the existing forward command slot to ask for a stop on the tread."""
+    root_x = env.scene["robot"].data.root_link_pos_w[:, 0] - env.scene.env_origins[:, 0]
+    target_x = target_x + tread_depth * getattr(env, "_stair_target_index", 0)
+    target_x = target_x + getattr(env, "_stair_goal_x_offset", 0.)
+    command = env.command_manager.get_command("twist")
+    command[:, 0] = speed * ((target_x - root_x) / brake_distance).clamp(0.0, 1.0)
+
+
+def _stair_sole_extent_x(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
+    """World x bounds of each collision sole, including its current rotation."""
+    step = env.common_step_counter
+    extent = getattr(env, "_stair_sole_extent", None)
+    if extent is not None and extent[0] == step:
+        return extent[1], extent[2]
+    robot = env.scene["robot"]
+    geometry = getattr(env, "_stair_sole_geometry", None)
+    if geometry is None:
+        model = env.sim.mj_model
+        ids, _ = robot.find_geoms(("left_foot_collision", "right_foot_collision"),
+                                  preserve_order=True)
+        vertices = []
+        for geom_id in robot.indexing.geom_ids[ids].tolist():
+            mesh = model.geom_dataid[geom_id]
+            start = model.mesh_vertadr[mesh]
+            vertices.append(torch.as_tensor(model.mesh_vert[start:start + model.mesh_vertnum[mesh]],
+                                            device=env.device))
+        geometry = env._stair_sole_geometry = (ids, vertices)
+    ids, vertices = geometry
+    axes = matrix_from_quat(robot.data.geom_quat_w[:, ids])[:, :, 0, :]
+    positions = robot.data.geom_pos_w[:, ids, 0]
+    world_x = [axes[:, foot] @ points.T + positions[:, foot, None]
+               for foot, points in enumerate(vertices)]
+    heels = torch.stack([x.amin(dim=-1) for x in world_x], dim=1)
+    toes = torch.stack([x.amax(dim=-1) for x in world_x], dim=1)
+    env._stair_sole_extent = (step, heels, toes)
+    return heels, toes
+
+
+def _stair_sole_inside(
+    env: ManagerBasedRlEnv, target_index: torch.Tensor, num_treads: int,
+) -> torch.Tensor:
+    """Check sole placement against tread edges, allowing up to 6 mm of overhang."""
+    heels, toes = _stair_sole_extent_x(env)
+    bounds = getattr(env, "_stair_tread_bounds", None)
+    if bounds is None:
+        treads = [env.sim.mj_model.geom(f"terrain_{i + 1}") for i in range(num_treads)]
+        bounds = env._stair_tread_bounds = torch.tensor(
+            [(g.pos[0] - g.size[0], g.pos[0] + g.size[0]) for g in treads],
+            dtype=toes.dtype, device=env.device,
+        )
+    lo, hi = bounds[target_index].unbind(dim=-1)
+    return ((heels >= lo[:, None] - 0.006) & (toes <= hi[:, None] + 0.006)).all(dim=1)
+
+
+def _stair_tread_loads(env: ManagerBasedRlEnv, num_treads: int, strict_tread: bool) -> torch.Tensor:
+    support_by_tread = []
+    for tread in range(num_treads):
+        contact = env.scene[f"stair_tread_contact_{tread}"].data
+        if strict_tread:
+            # Contact-frame force and surface normal reject vertical riser scrapes.
+            loaded = (contact.normal[..., 2].abs() > 0.75) & (contact.force[..., 0] >= 0.5)
+        else:
+            loaded = contact.force[..., 2].abs() >= 0.5
+        support_by_tread.append((contact.found > 0) & loaded)
+    return torch.stack(support_by_tread, dim=1)
+
+
+def stair_step_state(
+    env: ManagerBasedRlEnv, target_x: float | torch.Tensor, tread_depth: float, num_treads: int = 1,
+    strict_tread: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Measure loaded contact on the target tread and ordered, quiet arrival."""
+    step = env.common_step_counter
+    cache = getattr(env, "_single_stair_state", None)
+    if cache is not None and cache[0] == step:
+        return cache[1]
+
+    robot = env.scene["robot"].data
+    target_index = getattr(env, "_stair_target_index", None)
+    support_by_tread = _stair_tread_loads(env, num_treads, strict_tread)
+    support = support_by_tread[:, 0]
+    if target_index is not None:
+        rows = torch.arange(env.num_envs, device=env.device)
+        support = support_by_tread[rows, target_index]
+        target_x = target_x + tread_depth * target_index
+    lead = support.sum(dim=1) == 1
+    both_loaded = support.all(dim=1)
+    pair = both_loaded
+    if strict_tread:
+        assert target_index is not None
+        pair = pair & _stair_sole_inside(env, target_index, num_treads)
+        levels = torch.arange(num_treads, device=env.device)
+        higher = levels > target_index[:, None]
+        higher_loaded = (support_by_tread.any(dim=-1) & higher).any(dim=1)
+    planar_speed = robot.root_link_lin_vel_w[:, :2].norm(dim=1)
+    body_rate = robot.root_link_ang_vel_w.norm(dim=1)
+    position = robot.root_link_pos_w - env.scene.env_origins
+    centered = (position[:, 0] - target_x).abs() < 0.4 * tread_depth
+    upright = robot.projected_gravity_b[:, 2] < -0.96
+    quiet = (planar_speed < 0.035) & (body_rate < 0.6) & upright
+    fresh = env.episode_length_buf <= 1
+
+    if cache is None:
+        lead_steps = torch.zeros_like(env.episode_length_buf)
+        hold_steps = torch.zeros_like(lead_steps)
+        seen_pair = torch.zeros_like(pair)
+        lead_ok = torch.zeros_like(pair)
+        lead_foot = torch.full_like(lead_steps, -1)
+    else:
+        prev = cache[1]
+        lead_steps = prev["lead_steps"]
+        hold_steps = prev["hold_steps"]
+        seen_pair = prev["seen_pair"]
+        lead_ok = prev["lead_ok"]
+        lead_foot = prev["lead_foot"]
+        if target_index is not None:
+            fresh = fresh | (target_index != prev["target_index"])
+    lead_steps = torch.where(lead & ~seen_pair & ~fresh, lead_steps + 1, 0)
+    lead_confirmed = lead_steps >= round(0.06 / env.step_dt)
+    lead_foot = torch.where(fresh, -1, lead_foot)
+    lead_foot = torch.where(lead_confirmed & (lead_foot < 0), support[:, 1].long(), lead_foot)
+    lead_ok = (lead_ok | lead_confirmed) & ~fresh
+    training_start = getattr(env, "_stair_transfer_spawn", None)
+    if training_start is not None:
+        lead_ok = lead_ok | (fresh & (training_start == 2))
+    seen_pair = (seen_pair | both_loaded) & ~fresh
+    settled = lead_ok & pair & centered & quiet
+    hold_steps = torch.where(settled, hold_steps + 1, 0)
+    state = dict(lead_steps=lead_steps, lead_ok=lead_ok, lead_foot=lead_foot, seen_pair=seen_pair,
+                 pair=pair, hold_steps=hold_steps, centered=centered,
+                 planar_speed=planar_speed, body_rate=body_rate, upright=upright)
+    if target_index is not None:
+        state["target_index"] = target_index
+    if strict_tread:
+        state["higher_loaded"] = higher_loaded
+        state["support"] = support
+    env._single_stair_state = (step, state)
+    return state
+
+
+def stair_step_landing(
+    env: ManagerBasedRlEnv, target_x: float, tread_depth: float, num_treads: int = 1
+) -> torch.Tensor:
+    state = stair_step_state(env, target_x, tread_depth, num_treads)
+    stable = torch.exp(-((state["planar_speed"] / 0.07) ** 2)
+                       -((state["body_rate"] / 1.2) ** 2))
+    pair = state["pair"] & state["centered"] & state["upright"]
+    return 0.25 * (state["lead_steps"] == round(0.06 / env.step_dt)).float() + (
+        pair.float() * stable * (0.4 + 0.6 * state["lead_ok"].float())
+    )
+
+
+def _stair_ray_profile(env: ManagerBasedRlEnv):
+    """Height and hit validity along the median of three body-aligned ray rows."""
+    scan = env.scene["stair_forward_scan"].data
+    hits = scan.hit_pos_w.reshape(env.num_envs, 3, -1, 3)
+    valid = (scan.distances >= 0) & (scan.normals_w[..., 2] > 0.9)
+    valid = valid.reshape(env.num_envs, 3, -1).all(dim=1)
+    x = hits[:, 1, :, 0]
+    z = hits[..., 2].median(dim=1).values
+    return x, z, valid, scan.pos_w[:, 0]
+
+
+def stair_route_command(
+    env: ManagerBasedRlEnv, env_ids, num_treads: int, tread_depth: float,
+    walk_speed: float, climb_speed: float, brake_distance: float, exit_accel: float,
+    position_before_step: bool = True,
+    position_stop_gap: float | torch.Tensor = .038,
+    position_brake_time: float | torch.Tensor = 0.,
+    upper_climb_speed: float | None = None,
+    follow_speed: float | torch.Tensor | None = None,
+    follow_offset: float = 0.,
+    heading_kp: float = 0.,
+    hold_on_pair: bool = False,
+    heading_tolerance: float = .16,
+    steer_exit: bool = True,
+    position_toe_prediction: float | torch.Tensor = 0.,
+    rise_tolerance: float = 0.,
+    ray_max_rise: float = .060,
+) -> None:
+    """Discover each rise by raycast, settle on it, and walk onto the final plateau."""
+    robot = env.scene["robot"].data
+    root_x = robot.root_link_pos_w[:, 0]
+    root_q = robot.root_link_quat_w
+    yaw = torch.atan2(2. * (root_q[:, 0] * root_q[:, 3] + root_q[:, 1] * root_q[:, 2]),
+                      1. - 2. * (root_q[:, 2].square() + root_q[:, 3].square()))
+    fresh = env.episode_length_buf == 0
+    route = getattr(env, "stair_route", None)
+    if route is None:
+        phase = torch.zeros_like(env.episode_length_buf)
+        route = {"phase": phase, "index": phase.clone(), "completed": phase.clone(),
+                 "exit_steps": phase.clone(), "hold_steps": phase.clone(), "ahead_steps": phase.clone(),
+                 "plateau_steps": phase.clone(), "ready_steps": phase.clone(),
+                 "seen": torch.zeros_like(fresh),
+                 "skipped": torch.zeros_like(fresh), "premature_contact": torch.zeros_like(fresh),
+                 "target_x": torch.zeros_like(root_x), "target_z": torch.zeros_like(root_x),
+                 "exit_x": torch.zeros_like(root_x), "first_edge_x": torch.zeros_like(root_x),
+                 "toe_gap": torch.zeros_like(root_x), "approach_heading": yaw.clone(),
+                 "last_toe_x": torch.zeros_like(root_x), "toe_speed": torch.zeros_like(root_x),
+                 "position_braked": torch.zeros_like(fresh)}
+        env.stair_route = route
+    for field in route.values():
+        field[fresh] = 0
+    route["approach_heading"][fresh] = yaw[fresh]
+    heading_error = wrap_to_pi(route["approach_heading"] - yaw)
+
+    phase = route["phase"]
+    approach = (phase == 0) & ~fresh
+    positioning = phase == 4
+    climbing = phase == 1
+    checking = phase == 2
+    x, height, valid, scan_x = _stair_ray_profile(env)
+    floor = height[:, height.shape[1] // 2]
+    level = torch.where(checking, route["target_z"], floor)
+    edges = (x[:, :-1] + x[:, 1:]) * 0.5
+    ahead = edges - scan_x[:, None]
+    rise = height[:, 1:] - height[:, :-1]
+    on_level = (height[:, :-1] - level[:, None]).abs() < 0.002
+    candidate = (valid[:, :-1] & valid[:, 1:] & on_level & (rise >= 0.0035)
+                 & (rise <= ray_max_rise + rise_tolerance) & (ahead >= 0.005) & (ahead <= 0.235))
+    edge_x, ray = torch.where(candidate, edges, torch.inf).min(dim=1)
+    next_z = height.gather(1, (ray + 1)[:, None]).squeeze(1)
+    visible = edge_x.isfinite()
+    first_edge_visible = (approach | positioning) & visible
+    route["seen"] |= first_edge_visible
+    route["first_edge_x"] = torch.where(first_edge_visible, edge_x, route["first_edge_x"])
+    _, toes = _stair_sole_extent_x(env)
+    toe_x = toes.amax(dim=1)
+    toe_gap = route["first_edge_x"] - toe_x
+    route["toe_gap"] = torch.where(route["seen"], toe_gap, 0.0)
+    stage = torch.zeros_like(approach)
+    if position_before_step:
+        stage = approach & visible & (toe_gap <= 0.090)
+        slow = (robot.root_link_lin_vel_w[:, :2].norm(dim=1) < 0.035)
+        quiet = (robot.root_link_ang_vel_w.norm(dim=1) < 0.6)
+        ready = positioning & (toe_gap >= 0.014) & (toe_gap <= 0.040) & slow & quiet
+        if heading_kp:
+            ready = ready & (heading_error.abs() < heading_tolerance)
+        route["ready_steps"] = torch.where(ready, route["ready_steps"] + 1, 0)
+        enter = ready & (route["ready_steps"] >= round(0.10 / env.step_dt))
+    else:
+        enter = approach & visible & ((edge_x - root_x) <= 0.077)
+
+    # The pose check uses actual vertical support on each collision tread.
+    index = route["index"]
+    env._stair_target_index = index.clone()
+    target_x = route["target_x"] - env.scene.env_origins[:, 0] - index * tread_depth
+    landing = stair_step_state(env, target_x, tread_depth, num_treads, strict_tread=True)
+    ahead_loaded = climbing & landing["higher_loaded"]
+    route["premature_contact"] |= ahead_loaded
+    route["ahead_steps"] = torch.where(ahead_loaded, route["ahead_steps"] + 1, 0)
+    route["skipped"] |= route["ahead_steps"] >= round(0.06 / env.step_dt)
+    route["hold_steps"] = torch.where(climbing, landing["hold_steps"], 0)
+    landed = climbing & ~ahead_loaded & ~route["skipped"] & (route["hold_steps"] >= round(1.0 / env.step_dt))
+    route["completed"] += landed.long()
+
+    next_tread = checking & visible & (index + 1 < num_treads)
+    index += next_tread.long()
+    change_target = enter | next_tread
+    selected_edge = torch.where(enter, route["first_edge_x"], edge_x)
+    route["target_x"] = torch.where(change_target, selected_edge + tread_depth * 0.5, route["target_x"])
+    route["target_z"] = torch.where((first_edge_visible | next_tread), next_z, route["target_z"])
+
+    # A clear flat stretch at the current height confirms the exit; a ray miss
+    # or another rise keeps the robot in the hold phase.
+    forward = x - scan_x[:, None]
+    window = (forward >= 0.050) & (forward <= 0.175)
+    same_height = (height - route["target_z"][:, None]).abs() < 0.002
+    flat_ahead = ((valid & same_height) | ~window).all(dim=1) & (window.sum(dim=1) >= 8)
+    plateau = checking & ~visible & flat_ahead
+    route["plateau_steps"] = torch.where(plateau, route["plateau_steps"] + 1, 0)
+    resume = plateau & (route["plateau_steps"] >= 3)
+    route["exit_x"] = torch.where(resume, root_x, route["exit_x"])
+    phase[stage] = 4
+    phase[landed] = 2
+    phase[change_target] = 1
+    phase[resume] = 3
+
+    vx = torch.full_like(root_x, walk_speed)
+    # The walking actor has a reliable zero command and a trained walking range.
+    # Use a short, slow approach, then hold zero while checking the actual pose.
+    forward_speed = robot.root_link_lin_vel_w[:, 0].clamp_min(0.)
+    stop_gap = position_stop_gap + position_brake_time * forward_speed
+    can_advance = toe_gap > stop_gap
+    if isinstance(position_toe_prediction, torch.Tensor) or position_toe_prediction > 0:
+        toe_rate = ((toe_x - route["last_toe_x"]) / env.step_dt).clamp(-.40, .40)
+        route["toe_speed"] = torch.where(fresh, 0., route["toe_speed"].lerp(toe_rate, .40))
+        route["last_toe_x"] = toe_x
+        stop_gap = stop_gap + position_toe_prediction * (route["toe_speed"] - forward_speed).clamp_min(0.)
+        parked = (robot.root_link_lin_vel_w[:, :2].norm(dim=1) < .025) & (robot.root_link_ang_vel_w.norm(dim=1) < .45)
+        braked = route["position_braked"] | (toe_gap <= stop_gap)
+        # Finish braking before asking for another short step when still far away.
+        release = route["position_braked"] & parked & (toe_gap > .041)
+        route["position_braked"] = (phase == 4) & braked & ~release
+        if isinstance(position_toe_prediction, torch.Tensor):
+            can_advance = torch.where(position_toe_prediction > 0, ~route["position_braked"], can_advance)
+        else:
+            can_advance = ~route["position_braked"]
+    positioning_speed = torch.where(can_advance, min(walk_speed, 0.10), 0.0)
+    vx = torch.where(phase == 4, positioning_speed, vx)
+    speed = climb_speed if upper_climb_speed is None else torch.where(index > 0, upper_climb_speed, climb_speed)
+    if follow_speed is not None:
+        speed = torch.where(climbing & landing["lead_ok"], follow_speed, speed)
+    close_trailing = climbing & landing["lead_ok"] & ~landing["pair"]
+    brake_x = route["target_x"] + close_trailing.float() * follow_offset
+    advance = speed * ((brake_x - root_x) / brake_distance).clamp(0.0, 1.0)
+    vx = torch.where(phase == 1, advance, vx)
+    if hold_on_pair:
+        planted = climbing & landing["pair"] & landing["centered"] & landing["upright"]
+        vx = torch.where(planted, 0., vx)
+    vx = torch.where((phase == 2) | route["skipped"], 0.0, vx)
+    route["exit_steps"] += (phase == 3).long()
+    if exit_accel > 0:
+        exit_speed = (route["exit_steps"] * (exit_accel * env.step_dt)).clamp_max(walk_speed)
+        vx = torch.where(phase == 3, exit_speed, vx)
+    command = env.command_manager.get_command("twist")
+    command[:, 0] = vx
+    if heading_kp:
+        walking = (phase == 0) | (phase == 4) | ((phase == 3) & steer_exit)
+        turn = (heading_kp * heading_error).clamp(-.45, .45)
+        command[:, 2] = torch.where(walking & (heading_error.abs() > .045), turn, 0.)
+
+
+def stair_transfer_reset(
+    env: ManagerBasedRlEnv, env_ids, samples: dict, bank_fraction: float, trail_only: bool = False,
+    second_fraction: float = 0., approach_fraction: float = .42, goal_x_noise: float = 0.,
+    pair_recovery: bool = False, ordered_starts: bool = False,
+) -> None:
+    """Initialize part of the batch from states physically visited on the same stairs."""
+    if env_ids is None:
+        env_ids = torch.arange(env.num_envs, device=env.device)
+    if not hasattr(env, "_stair_transfer_spawn"):
+        env._stair_transfer_spawn = torch.zeros_like(env.episode_length_buf)
+    if not hasattr(env, "_stair_target_index"):
+        env._stair_target_index = torch.zeros_like(env.episode_length_buf)
+    env._stair_sole_extent = None
+    env._stair_transfer_spawn[env_ids] = 0
+    env._stair_target_index[env_ids] = 0
+    has_action_history = any(key.endswith("_action") for key in samples)
+    if has_action_history:
+        if not hasattr(env, "_stair_transfer_reset_action"):
+            env._stair_transfer_reset_action = torch.zeros_like(env.action_manager.action)
+        env._stair_transfer_reset_action[env_ids] = 0.
+    if goal_x_noise:
+        if not hasattr(env, "_stair_goal_x_offset"):
+            env._stair_goal_x_offset = torch.zeros(env.num_envs, device=env.device)
+        env._stair_goal_x_offset[env_ids] = (2. * torch.rand(len(env_ids), device=env.device) - 1.) * goal_x_noise
+    if not samples or (bank_fraction == 0 and second_fraction == 0):
+        return
+    bank = getattr(env, "_stair_transfer_bank", None)
+    if bank is None:
+        bank = env._stair_transfer_bank = {key: value.to(env.device) for key, value in samples.items()}
+    draw = torch.rand(len(env_ids), device=env.device)
+    nq = env.sim.mj_model.nq
+    # Assign real approach, one-foot and two-foot poses in that order.
+    lead_end = approach_fraction + (1. - approach_fraction) * (.38 / .58)
+    if pair_recovery:
+        kinds = (("near_pair", 2, 0., .80), ("pair", 2, .80, 1.))
+    elif trail_only:
+        kinds = (("lead", 1, 0., .78), ("pair", 2, .78, 1.))
+    else:
+        kinds = (("approach", 0, 0., approach_fraction), ("lead", 1, approach_fraction, lead_end),
+                 ("pair", 2, lead_end, 1.))
+    assignments = [(key, kind, lo * bank_fraction * (1. - second_fraction),
+                    hi * bank_fraction * (1. - second_fraction), 0)
+                   for key, kind, lo, hi in kinds]
+    if second_fraction:
+        assignments.append(("second_start", 0, 1. - second_fraction, 1., 1))
+    for key, kind, lo, hi, target in assignments:
+        if key not in bank:
+            continue
+        ids = env_ids[(draw >= lo) & (draw < hi)]
+        rows = ids % len(bank[key]) if ordered_starts else torch.randint(len(bank[key]), (len(ids),), device=env.device)
+        data = bank[key][rows]
+        pose = data[:, :nq].clone()
+        pose[:, :3] += env.scene.env_origins[ids]
+        env.sim.data.qpos[ids] = pose
+        env.sim.data.qvel[ids] = data[:, nq:]
+        env.sim.data.qacc_warmstart[ids] = 0.
+        env._stair_transfer_spawn[ids] = kind
+        env._stair_target_index[ids] = target
+        action_key = f"{key}_action"
+        if action_key in bank:
+            env._stair_transfer_reset_action[ids] = bank[action_key][rows]
+
+
+def stair_transfer_previous_action(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """Use the real previous action when replaying the first frame of a saved pose."""
+    action = env.action_manager.action
+    saved = getattr(env, "_stair_transfer_reset_action", None)
+    if saved is None:
+        return action
+    fresh = env.episode_length_buf == 0
+    return torch.where(fresh[:, None], saved, action)
+
+
+def _stair_foot_bottom(env: ManagerBasedRlEnv) -> torch.Tensor:
+    _stair_sole_extent_x(env)  # Resolve the two sole meshes once.
+    ids, vertices = env._stair_sole_geometry
+    robot = env.scene["robot"].data
+    axes = matrix_from_quat(robot.geom_quat_w[:, ids])[:, :, 2, :]
+    positions = robot.geom_pos_w[:, ids, 2]
+    return torch.stack([(axes[:, foot] @ points.T + positions[:, foot, None]).amin(dim=1)
+                        for foot, points in enumerate(vertices)], dim=1)
+
+
+def stair_transfer_features(
+    env: ManagerBasedRlEnv, target_x: float | torch.Tensor, target_z: float | torch.Tensor,
+    tread_depth: float,
+) -> torch.Tensor:
+    """Six goal features for the climbing actor's body-command slots."""
+    robot = env.scene["robot"].data
+    x = robot.root_link_pos_w[:, 0] - env.scene.env_origins[:, 0]
+    heels, toes = _stair_sole_extent_x(env)
+    center = (heels + toes) * 0.5 - env.scene.env_origins[:, 0:1]
+    floor = _stair_foot_bottom(env) - env.scene.env_origins[:, 2:3]
+    tx = torch.as_tensor(target_x, device=env.device)
+    tz = torch.as_tensor(target_z, device=env.device)
+    dx = (tx[..., None] - center) / tread_depth
+    dz = (tz[..., None] - floor) / .03
+    heading = matrix_from_quat(robot.root_link_quat_w)[:, 1, 0]
+    return torch.cat((((tx - x) / .1)[:, None], dx, dz, heading[:, None]), dim=1).clamp(-3., 3.)
+
+
+def stair_transfer_observation(
+    env: ManagerBasedRlEnv, target_x: float, target_z: float, tread_depth: float,
+) -> torch.Tensor:
+    index = getattr(env, "_stair_target_index", 0)
+    offset = getattr(env, "_stair_goal_x_offset", 0.)
+    return stair_transfer_features(env, target_x + index * tread_depth + offset,
+                                   target_z * (index + 1), tread_depth)
+
+
+def stair_transfer_contact_observation(
+    env: ManagerBasedRlEnv, num_treads: int, index: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Keep head pitch commands and use two slots for actual tread support."""
+    head = env.command_manager.get_command("head_pose")[:, :2]
+    support = _stair_tread_loads(env, num_treads, strict_tread=True)
+    if index is None:
+        index = getattr(env, "_stair_target_index", None)
+    active = support[:, 0] if index is None else support[torch.arange(env.num_envs, device=env.device), index]
+    return torch.cat((head, active.float()), dim=1)
+
+
+def stair_transfer_reward(
+    env: ManagerBasedRlEnv, target_x: float, riser: float, tread_depth: float, num_treads: int,
+    alignment_scale: float = 0., heading_scale: float = 0., lead_retention: float = 0.,
+    hold_scale: float = 0., completion_bonus: float = 0.,
+) -> torch.Tensor:
+    """Shape lift, same-tread support, and a quiet stop on the raised surface."""
+    state = stair_step_state(env, target_x, tread_depth, num_treads, strict_tread=True)
+    index = env._stair_target_index[:, None]
+    target_x = target_x + index * tread_depth
+    target_height = riser * (index + 1)
+    heels, toes = _stair_sole_extent_x(env)
+    toe_x = toes - env.scene.env_origins[:, 0:1]
+    center_x = (heels + toes) * 0.5 - env.scene.env_origins[:, 0:1]
+    floor = _stair_foot_bottom(env) - env.scene.env_origins[:, 2:3]
+    edge = target_x - tread_depth * .5
+    lift = ((floor - riser * index) / (riser + .006)).clamp(0., 1.)
+    before_edge = ((edge - toe_x) / .025).clamp(0., 1.)
+    near_edge = torch.exp(-(((edge - toe_x) / .065) ** 2))
+    lift_score = (lift * before_edge * near_edge).amax(dim=1)
+    foot_score = torch.exp(-(((center_x - target_x) / .055) ** 2)
+                           -(((floor - target_height) / .025) ** 2))
+    one_loaded = state["support"].any(dim=1).float()
+    quiet = torch.exp(-((state["planar_speed"] / .075) ** 2)
+                      -((state["body_rate"] / 1.3) ** 2))
+    pair = state["pair"] & state["centered"] & state["upright"]
+    settled = pair.float() * quiet * (0.3 + 0.7 * state["lead_ok"].float())
+    score = (1.3 * lift_score + 1.4 * foot_score.amax(dim=1)
+             + one_loaded * (1.5 + 2.5 * foot_score.amin(dim=1)) + 10. * settled)
+    if hold_scale > 0:
+        hold_steps = state["hold_steps"]
+        required = round(1.0 / env.step_dt)
+        progress = hold_steps.clamp_max(required).float() / required
+        score += hold_scale * (progress + 4. * (hold_steps == required).float())
+    if completion_bonus > 0:
+        completed = ((state["hold_steps"] == round(1.0 / env.step_dt)) & ~state["higher_loaded"])
+        score += completed.float() * (completion_bonus / env.step_dt)
+    if alignment_scale > 0 or lead_retention > 0:
+        # Both feet often make contact, yet the walking stride leaves one sole
+        # hanging off the front or back. Pay for bringing the whole sole in.
+        lo, hi = target_x - tread_depth * .5, target_x + tread_depth * .5
+        heel_x = heels - env.scene.env_origins[:, 0:1]
+        overhang = (lo - heel_x).clamp_min(0.) + (toe_x - hi).clamp_min(0.)
+        inside = torch.exp(-((overhang / .018) ** 2))
+        precise = torch.exp(-(((center_x - target_x) / .023) ** 2)
+                            -(((floor - target_height) / .022) ** 2))
+        placement = inside * precise
+        if alignment_scale > 0:
+            score += alignment_scale * one_loaded * state["upright"].float() * placement.amin(dim=1)
+        if lead_retention > 0:
+            lead_foot = state["lead_foot"]
+            rows = torch.arange(env.num_envs, device=env.device)
+            lead_loaded = (lead_foot >= 0) & state["support"][rows, lead_foot.clamp_min(0)]
+            trailing_placement = placement[rows, 1 - lead_foot.clamp_min(0)]
+            score += lead_retention * (lead_loaded & state["upright"]).float() * trailing_placement
+    if heading_scale > 0:
+        forward = matrix_from_quat(env.scene["robot"].data.root_link_quat_w)[:, :, 0]
+        yaw = torch.atan2(forward[:, 1], forward[:, 0])
+        facing = torch.exp(-((yaw / .16) ** 2))
+        score += heading_scale * state["support"].all(dim=1).float() * facing
+    return score
+
+
+def stair_transfer_held(
+    env: ManagerBasedRlEnv, target_x: float, tread_depth: float, num_treads: int,
+) -> torch.Tensor:
+    state = stair_step_state(env, target_x, tread_depth, num_treads, strict_tread=True)
+    return (state["hold_steps"] >= round(1.0 / env.step_dt)) & ~state["higher_loaded"]
+
+
+def stair_transfer_overstep(
+    env: ManagerBasedRlEnv, target_x: float, tread_depth: float, num_treads: int,
+    reject_first_contact: bool = False,
+) -> torch.Tensor:
+    state = stair_step_state(env, target_x, tread_depth, num_treads, strict_tread=True)
+    active = state["higher_loaded"] & (env.episode_length_buf > 1)
+    if reject_first_contact:
+        return active
+    previous = getattr(env, "_stair_transfer_ahead", torch.zeros_like(env.episode_length_buf))
+    streak = env._stair_transfer_ahead = torch.where(active, previous + 1, 0)
+    return streak >= round(.06 / env.step_dt)
